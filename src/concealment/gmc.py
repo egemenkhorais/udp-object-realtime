@@ -14,10 +14,10 @@ class GlobalMotionCompensator:
 
     def __init__(
         self,
-        scale: float = 0.35,
-        max_corners: int = 200,
-        quality_level: float = 0.01,
-        min_distance: int = 10,
+        scale: float = 0.22,
+        max_corners: int = 80,
+        quality_level: float = 0.02,
+        min_distance: int = 8,
         min_inliers: int = 8,
     ) -> None:
         self.scale = scale
@@ -25,7 +25,14 @@ class GlobalMotionCompensator:
         self.quality_level = quality_level
         self.min_distance = min_distance
         self.min_inliers = min_inliers
-        self._erode_kernel = np.ones((5, 5), dtype=np.uint8)
+        self._erode_kernel = np.ones((3, 3), dtype=np.uint8)
+        self._lk_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03)
+
+    @staticmethod
+    def _to_mask_u8(loss_mask: np.ndarray) -> np.ndarray:
+        if loss_mask.dtype == np.uint8:
+            return loss_mask
+        return (loss_mask > 0).astype(np.uint8)
 
     def estimate_affine(
         self,
@@ -40,18 +47,18 @@ class GlobalMotionCompensator:
         sy = sh / h
 
         prev_gray = cv2.cvtColor(
-            cv2.resize(prev_bgr, (sw, sh), interpolation=cv2.INTER_AREA),
+            cv2.resize(prev_bgr, (sw, sh), interpolation=cv2.INTER_LINEAR),
             cv2.COLOR_BGR2GRAY,
         )
         curr_gray = cv2.cvtColor(
-            cv2.resize(corrupted_bgr, (sw, sh), interpolation=cv2.INTER_AREA),
+            cv2.resize(corrupted_bgr, (sw, sh), interpolation=cv2.INTER_LINEAR),
             cv2.COLOR_BGR2GRAY,
         )
 
-        # Kayıp blok sınırlarındaki siyah kenarlardan sahte köşe seçmemek için geçerli maskeyi aşındır
-        valid_full = (loss_mask == 0).astype(np.uint8)
-        valid_small = cv2.resize(valid_full, (sw, sh), interpolation=cv2.INTER_NEAREST)
-        valid_safe = cv2.erode(valid_small, self._erode_kernel, iterations=1)
+        # Tam çözünürlüklü ara kopya üretmeden sadece küçük boyutta geçerli maskeyi çıkar
+        mask_u8 = self._to_mask_u8(loss_mask)
+        mask_small = cv2.resize(mask_u8, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        valid_safe = cv2.erode((mask_small == 0).astype(np.uint8), self._erode_kernel, iterations=1)
 
         pts_prev = cv2.goodFeaturesToTrack(
             prev_gray,
@@ -68,8 +75,9 @@ class GlobalMotionCompensator:
             curr_gray,
             pts_prev,
             None,
-            winSize=(15, 15),
-            maxLevel=3,
+            winSize=(11, 11),
+            maxLevel=2,
+            criteria=self._lk_criteria,
         )
         if pts_curr is None or status is None:
             return None
@@ -80,7 +88,6 @@ class GlobalMotionCompensator:
         if len(p0) < self.min_inliers:
             return None
 
-        # Hedef nokta yalnızca curr karesindeki sağlam (kayıp olmayan) bölgedeyse kabul et
         xi = np.rint(p1[:, 0]).astype(np.int32)
         yi = np.rint(p1[:, 1]).astype(np.int32)
         in_bounds = (xi >= 0) & (xi < sw) & (yi >= 0) & (yi < sh)
@@ -97,13 +104,13 @@ class GlobalMotionCompensator:
             p0,
             p1,
             method=cv2.RANSAC,
-            ransacReprojThreshold=3.0,
-            maxIters=500,
+            ransacReprojThreshold=2.5,
+            maxIters=150,
+            confidence=0.98,
         )
         if M is None or inliers is None or int(inliers.sum()) < self.min_inliers:
             return None
 
-        # Aşırı ölçek/kayma sıçramalarına karşı güvenlik sınırı
         scale_est = math.hypot(float(M[0, 0]), float(M[1, 0]))
         if not (0.85 <= scale_est <= 1.15):
             return None
@@ -145,10 +152,10 @@ class GlobalMotionCompensator:
         prev_bgr: np.ndarray | None,
         loss_mask: np.ndarray,
     ) -> np.ndarray:
-        mask_bool = loss_mask > 0
-        if not np.any(mask_bool):
+        mask_u8 = self._to_mask_u8(loss_mask)
+        if cv2.countNonZero(mask_u8) == 0:
             return corrupted_bgr
-        warped = self.warp_prev(corrupted_bgr, prev_bgr, loss_mask)
+        warped = self.warp_prev(corrupted_bgr, prev_bgr, mask_u8)
         out = corrupted_bgr.copy()
-        out[mask_bool] = warped[mask_bool]
+        cv2.copyTo(warped, mask_u8, out)
         return out
