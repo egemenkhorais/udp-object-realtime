@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import cv2
+import numpy as np
 import yaml
 
 from src.tracking.tracker import UAVTracker
@@ -46,7 +47,7 @@ def iter_source_frames(source: Path):
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Faz 3: UDP Akışı + Paket Kaybı Altında MOT")
+    p = argparse.ArgumentParser(description="Faz 3/4: UDP Akışı + Paket Kaybı Altında MOT ve DL Onarım")
     p.add_argument("--source", type=Path, required=True, help="Görüntü klasörü veya video yolu")
     p.add_argument("--weights", type=Path, default=Path("weights/best.pt"))
     p.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
@@ -63,7 +64,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--loss-mode", choices=["none", "bernoulli", "gilbert_elliott"], default="none")
     p.add_argument("--loss-rate", type=float, default=0.0)
     p.add_argument("--burst-length", type=float, default=4.0)
-    p.add_argument("--concealment", choices=["zero", "prev"], default="zero")
+    p.add_argument("--concealment", choices=["zero", "prev", "dl"], default="zero")
+    p.add_argument(
+        "--concealer-weights",
+        type=Path,
+        default=Path("runs/phase4_concealer/best_concealer.pt"),
+        help="--concealment dl için SpatioTemporalUNet ağırlık yolu",
+    )
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -75,6 +82,18 @@ def main() -> None:
     trk_cfg = cfg.get("tracking", {})
 
     args.output.mkdir(parents=True, exist_ok=True)
+
+    concealer = None
+    if args.concealment == "dl":
+        if not args.concealer_weights.exists():
+            raise FileNotFoundError(f"Concealer ağırlığı bulunamadı: {args.concealer_weights}")
+        from src.concealment import DLConcealer
+
+        concealer = DLConcealer(weights_path=args.concealer_weights, device=args.device)
+        # CUDA warmup (ilk karede kernel derleme gecikmesini ölçümden ayırmak için)
+        dummy_img = np.zeros((540, args.resize_width, 3), dtype=np.uint8)
+        dummy_mask = np.ones((540, args.resize_width), dtype=np.uint8)
+        _ = concealer.conceal(dummy_img, dummy_img, dummy_mask)
 
     detector = UAVDetector(
         weights=str(args.weights),
@@ -106,11 +125,12 @@ def main() -> None:
         seed=args.seed,
     )
 
+    receiver_concealment = "zero" if args.concealment == "dl" else args.concealment
     receiver = UDPVideoReceiver(
         host="127.0.0.1",
         port=args.port,
         frame_timeout_ms=60.0,
-        concealment=args.concealment,
+        concealment=receiver_concealment,
     )
     sender = UDPVideoSender(
         host="127.0.0.1",
@@ -132,10 +152,12 @@ def main() -> None:
     t_sender.start()
 
     writer = None
+    prev_frame: np.ndarray | None = None
     lifespans: dict[int, int] = defaultdict(int)
     total_dets = 0
     tile_losses: list[float] = []
     latencies_ms: list[float] = []
+    conceal_times_ms: list[float] = []
     infer_times_ms: list[float] = []
 
     t_start = time.perf_counter()
@@ -149,7 +171,16 @@ def main() -> None:
             tile_losses.append(rec.tile_loss_rate)
             latencies_ms.append(event.latency_ms)
 
-            res = detector.predict(rec.image, frame_id=rec.frame_id)
+            frame_img = rec.image
+            if concealer is not None:
+                tc0 = time.perf_counter()
+                frame_img = concealer.conceal(rec.image, prev_frame, rec.loss_mask)
+                conceal_times_ms.append((time.perf_counter() - tc0) * 1000.0)
+                prev_frame = frame_img
+            else:
+                conceal_times_ms.append(0.0)
+
+            res = detector.predict(frame_img, frame_id=rec.frame_id)
             infer_times_ms.append(res.inference_ms)
             res = tracker.update(res)
 
@@ -159,7 +190,7 @@ def main() -> None:
                     lifespans[d.track_id] += 1
 
             if not args.no_video:
-                vis = UAVDetector.draw(rec.image, res, trails=tracker.trails)
+                vis = UAVDetector.draw(frame_img, res, trails=tracker.trails)
                 hud = (
                     f"UDP {args.loss_mode} ({args.loss_rate*100:.0f}%) | "
                     f"TileLoss: {rec.tile_loss_rate*100:.1f}% | "
@@ -200,6 +231,7 @@ def main() -> None:
         "max_datagram_bytes": sender.max_datagram_bytes,
         "avg_tile_loss_rate": round(sum(tile_losses) / max(n_frames, 1), 4),
         "avg_udp_latency_ms": round(sum(latencies_ms) / max(n_frames, 1), 2),
+        "avg_conceal_ms": round(sum(conceal_times_ms) / max(n_frames, 1), 2),
         "avg_inference_ms": round(sum(infer_times_ms) / max(n_frames, 1), 2),
         "avg_fps": round(n_frames / elapsed, 2),
         "avg_detections_per_frame": round(total_dets / max(n_frames, 1), 2),
