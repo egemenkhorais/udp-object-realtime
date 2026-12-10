@@ -10,7 +10,11 @@ from src.concealment.model import SpatioTemporalUNet
 
 
 class DLConcealer:
-    """Eğitilmiş SpatioTemporalUNet ile GPU-hızlandırılmış kayıp blok onarımı."""
+    """
+    Eğitilmiş SpatioTemporalUNet ile GPU-hızlandırılmış kayıp blok onarımı.
+    infer_scale < 1.0 iken tam görüntüyü bulanıklaştırmak yerine yalnızca
+    düzeltme artığını (delta = pred - prev) büyütüp keskin prev karesine ekler.
+    """
 
     def __init__(
         self,
@@ -45,12 +49,10 @@ class DLConcealer:
 
         h, w = corrupted_bgr.shape[:2]
 
-        # uint8 olarak GPU'ya kopyala (float32'ye göre 4x daha az veri aktarımı)
         curr_u8 = torch.from_numpy(np.ascontiguousarray(corrupted_bgr)).to(self.device, non_blocking=True)
         prev_u8 = torch.from_numpy(np.ascontiguousarray(prev_bgr)).to(self.device, non_blocking=True)
         mask_u8 = torch.from_numpy(np.ascontiguousarray(mask_bool)).to(self.device, non_blocking=True)
 
-        # BGR -> RGB, [0, 1], (1, 3, H, W) dönüşümlerini GPU'da yap
         curr_t = curr_u8.flip(-1).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
         prev_t = prev_u8.flip(-1).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
         mask_t = mask_u8.unsqueeze(0).unsqueeze(0).float()
@@ -69,12 +71,13 @@ class DLConcealer:
             pred_in = self.model(inp)
 
         if self.infer_scale < 1.0:
-            pred_full = F.interpolate(pred_in.float(), size=(h, w), mode="bilinear", align_corners=False)
-            out_t = curr_t * (1.0 - mask_t) + pred_full * mask_t
+            delta_in = pred_in.float() - prev_in
+            delta_full = F.interpolate(delta_in, size=(h, w), mode="bilinear", align_corners=False)
+            repaired_full = (prev_t + delta_full).clamp_(0.0, 1.0)
+            out_t = curr_t * (1.0 - mask_t) + repaired_full * mask_t
         else:
             out_t = pred_in.float()
 
-        # RGB -> BGR uint8 dönüşümünü GPU'da tamamlayıp tek seferde CPU'ya çek
         out_bgr = (
             out_t.squeeze(0)
             .clamp_(0.0, 1.0)
