@@ -47,7 +47,7 @@ def iter_source_frames(source: Path):
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Faz 3/4: UDP Akışı + Paket Kaybı Altında MOT ve DL Onarım")
+    p = argparse.ArgumentParser(description="Faz 3/4: UDP Akışı + Paket Kaybı Altında MOT ve Onarım")
     p.add_argument("--source", type=Path, required=True, help="Görüntü klasörü veya video yolu")
     p.add_argument("--weights", type=Path, default=Path("weights/best.pt"))
     p.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
@@ -61,15 +61,25 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--jpeg-quality", type=int, default=75)
     p.add_argument("--resize-width", type=int, default=960)
     p.add_argument("--target-fps", type=float, default=30.0)
+    p.add_argument("--frame-timeout-ms", type=float, default=60.0)
     p.add_argument("--loss-mode", choices=["none", "bernoulli", "gilbert_elliott"], default="none")
     p.add_argument("--loss-rate", type=float, default=0.0)
     p.add_argument("--burst-length", type=float, default=4.0)
-    p.add_argument("--concealment", choices=["zero", "prev", "dl"], default="zero")
+    p.add_argument(
+        "--concealment",
+        choices=["zero", "prev", "mc_prev", "dl", "mc_dl"],
+        default="zero",
+    )
     p.add_argument(
         "--concealer-weights",
         type=Path,
         default=Path("runs/phase4_concealer/best_concealer.pt"),
-        help="--concealment dl için SpatioTemporalUNet ağırlık yolu",
+    )
+    p.add_argument(
+        "--dl-scale",
+        type=float,
+        default=0.5,
+        help="DLConcealer çıkarım ölçeği (0.5 = yarı çözünürlük, 4x daha hızlı)",
     )
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
@@ -83,14 +93,23 @@ def main() -> None:
 
     args.output.mkdir(parents=True, exist_ok=True)
 
+    gmc = None
+    if args.concealment in {"mc_prev", "mc_dl"}:
+        from src.concealment import GlobalMotionCompensator
+
+        gmc = GlobalMotionCompensator()
+
     concealer = None
-    if args.concealment == "dl":
+    if args.concealment in {"dl", "mc_dl"}:
         if not args.concealer_weights.exists():
             raise FileNotFoundError(f"Concealer ağırlığı bulunamadı: {args.concealer_weights}")
         from src.concealment import DLConcealer
 
-        concealer = DLConcealer(weights_path=args.concealer_weights, device=args.device)
-        # CUDA warmup (ilk karede kernel derleme gecikmesini ölçümden ayırmak için)
+        concealer = DLConcealer(
+            weights_path=args.concealer_weights,
+            device=args.device,
+            infer_scale=args.dl_scale,
+        )
         dummy_img = np.zeros((540, args.resize_width, 3), dtype=np.uint8)
         dummy_mask = np.ones((540, args.resize_width), dtype=np.uint8)
         _ = concealer.conceal(dummy_img, dummy_img, dummy_mask)
@@ -125,11 +144,11 @@ def main() -> None:
         seed=args.seed,
     )
 
-    receiver_concealment = "zero" if args.concealment == "dl" else args.concealment
+    receiver_concealment = "zero" if args.concealment in {"mc_prev", "dl", "mc_dl"} else args.concealment
     receiver = UDPVideoReceiver(
         host="127.0.0.1",
         port=args.port,
-        frame_timeout_ms=60.0,
+        frame_timeout_ms=args.frame_timeout_ms,
         concealment=receiver_concealment,
     )
     sender = UDPVideoSender(
@@ -172,9 +191,20 @@ def main() -> None:
             latencies_ms.append(event.latency_ms)
 
             frame_img = rec.image
-            if concealer is not None:
+            if args.concealment == "mc_prev":
+                tc0 = time.perf_counter()
+                frame_img = gmc.conceal(rec.image, prev_frame, rec.loss_mask)
+                conceal_times_ms.append((time.perf_counter() - tc0) * 1000.0)
+                prev_frame = frame_img
+            elif args.concealment == "dl":
                 tc0 = time.perf_counter()
                 frame_img = concealer.conceal(rec.image, prev_frame, rec.loss_mask)
+                conceal_times_ms.append((time.perf_counter() - tc0) * 1000.0)
+                prev_frame = frame_img
+            elif args.concealment == "mc_dl":
+                tc0 = time.perf_counter()
+                aligned_prev = gmc.warp_prev(rec.image, prev_frame, rec.loss_mask)
+                frame_img = concealer.conceal(rec.image, aligned_prev, rec.loss_mask)
                 conceal_times_ms.append((time.perf_counter() - tc0) * 1000.0)
                 prev_frame = frame_img
             else:
@@ -221,6 +251,7 @@ def main() -> None:
         "target_loss_rate": args.loss_rate,
         "burst_length": args.burst_length,
         "concealment": args.concealment,
+        "dl_scale": args.dl_scale if args.concealment in {"dl", "mc_dl"} else None,
         "grid": f"{args.grid_rows}x{args.grid_cols}",
         "frames_sent": sender.frames_sent,
         "frames_received": n_frames,
