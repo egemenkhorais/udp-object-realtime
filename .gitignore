@@ -1,4 +1,3 @@
-cat << 'EOF' > .gitignore
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -6,15 +5,20 @@ __pycache__/
 venv/
 .idea/
 .DS_Store
+.ipynb_checkpoints/
 
 # Veri setleri, model ağırlıkları ve eğitim çıktıları
 data/
 datasets/
 runs/
+runs_v2/
 weights/
+gmc_cache/
 *.pt
 *.onnx
 *.engine
 *.mp4
 *.avi
-EOF
+*.npz
+*.tar.gz
+*.zip
