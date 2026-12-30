@@ -4,6 +4,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
+import torch.nn.functional as F
 from ultralytics import YOLO
 
 from src.core.config import resolve_device
@@ -18,11 +20,13 @@ class UAVDetector:
         imgsz: int = 640,
         conf_threshold: float = 0.25,
         iou_threshold: float = 0.45,
+        half: bool = False,
     ) -> None:
         self.device = resolve_device(device)
         self.imgsz = imgsz
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
+        self.half = bool(half and str(self.device).startswith("cuda"))
         self.model = YOLO(str(weights))
         self.class_names: dict[int, str] = self.model.names
 
@@ -33,24 +37,23 @@ class UAVDetector:
             source=dummy,
             imgsz=self.imgsz,
             device=self.device,
+            half=self.half,
             verbose=False,
         )
 
-    def predict(self, frame: np.ndarray, frame_id: int = 0) -> FrameResult:
-        height, width = frame.shape[:2]
-        start = time.perf_counter()
-
-        results = self.model.predict(
-            source=frame,
-            imgsz=self.imgsz,
-            conf=self.conf_threshold,
-            iou=self.iou_threshold,
-            device=self.device,
-            verbose=False,
-        )
-
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
+    def _parse_results(
+        self,
+        results,
+        width: int,
+        height: int,
+        frame_id: int,
+        elapsed_ms: float,
+        scale_xy: tuple[float, float] = (1.0, 1.0),
+        pad_xy: tuple[float, float] = (0.0, 0.0),
+    ) -> FrameResult:
         detections: list[Detection] = []
+        sx, sy = scale_xy
+        px, py = pad_xy
 
         boxes = results[0].boxes
         if boxes is not None and len(boxes) > 0:
@@ -59,12 +62,18 @@ class UAVDetector:
             cls_list = boxes.cls.cpu().numpy().astype(int)
 
             for (x1, y1, x2, y2), conf, cls_id in zip(xyxy_list, conf_list, cls_list):
+                ox1 = max(0.0, min(float(width), (float(x1) - px) / sx))
+                oy1 = max(0.0, min(float(height), (float(y1) - py) / sy))
+                ox2 = max(0.0, min(float(width), (float(x2) - px) / sx))
+                oy2 = max(0.0, min(float(height), (float(y2) - py) / sy))
+                if ox2 <= ox1 or oy2 <= oy1:
+                    continue
                 detections.append(
                     Detection(
-                        x1=float(x1),
-                        y1=float(y1),
-                        x2=float(x2),
-                        y2=float(y2),
+                        x1=ox1,
+                        y1=oy1,
+                        x2=ox2,
+                        y2=oy2,
                         confidence=float(conf),
                         class_id=int(cls_id),
                         class_name=self.class_names.get(int(cls_id), str(cls_id)),
@@ -77,6 +86,75 @@ class UAVDetector:
             height=height,
             inference_ms=elapsed_ms,
             detections=detections,
+        )
+
+    def predict(self, frame: np.ndarray, frame_id: int = 0) -> FrameResult:
+        height, width = frame.shape[:2]
+        start = time.perf_counter()
+
+        results = self.model.predict(
+            source=frame,
+            imgsz=self.imgsz,
+            conf=self.conf_threshold,
+            iou=self.iou_threshold,
+            device=self.device,
+            half=self.half,
+            verbose=False,
+        )
+
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        return self._parse_results(results, width, height, frame_id, elapsed_ms)
+
+    @torch.inference_mode()
+    def predict_tensor(
+        self,
+        img_bchw_01: torch.Tensor,
+        orig_shape: tuple[int, int],
+        frame_id: int = 0,
+    ) -> FrameResult:
+        """
+        Zero-copy GPU inference from a (1, 3, H, W) RGB float [0, 1] tensor.
+        Letterboxes directly on GPU to (self.imgsz, self.imgsz) so TensorRT and
+        PyTorch models run without redundant CPU-GPU round-trips.
+        """
+        orig_h, orig_w = orig_shape
+        _, _, h, w = img_bchw_01.shape
+        start = time.perf_counter()
+
+        r = min(self.imgsz / float(h), self.imgsz / float(w))
+        new_h = max(1, int(round(h * r)))
+        new_w = max(1, int(round(w * r)))
+        resized = F.interpolate(img_bchw_01, size=(new_h, new_w), mode="bilinear", align_corners=False)
+
+        pad_h = self.imgsz - new_h
+        pad_w = self.imgsz - new_w
+        top = pad_h // 2
+        bottom = pad_h - top
+        left = pad_w // 2
+        right = pad_w - left
+        canvas = F.pad(resized, (left, right, top, bottom), mode="constant", value=114.0 / 255.0)
+
+        results = self.model.predict(
+            source=canvas,
+            imgsz=self.imgsz,
+            conf=self.conf_threshold,
+            iou=self.iou_threshold,
+            device=self.device,
+            half=self.half,
+            verbose=False,
+        )
+
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        sx = new_w / float(orig_w)
+        sy = new_h / float(orig_h)
+        return self._parse_results(
+            results,
+            orig_w,
+            orig_h,
+            frame_id,
+            elapsed_ms,
+            scale_xy=(sx, sy),
+            pad_xy=(float(left), float(top)),
         )
 
     @staticmethod

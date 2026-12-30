@@ -24,3 +24,38 @@ tracking:
   minimum_matching_threshold: 0.88
   frame_rate: 30
   trail_length: 20
+
+# AeroStream-Vision v2 defaults (backward-compatible additions)
+transport_v2:
+  grid_rows: 10
+  grid_cols: 10
+  jpeg_quality: 70
+  min_quality: 30
+  resize_width: 960
+  interleave: true
+  fec_group_size: 8
+  strict_mtu: true
+  roi_fec: true
+  frame_timeout_ms: 60.0
+  max_buffered_frames: 3
+
+concealer_v2:
+  base_ch: 32
+  infer_scale: 0.5
+  use_homography: true
+  weights: runs_v2/concealer_v2/best_concealer_v2.pt
+
+tracker_v2:
+  track_activation_threshold: 0.35
+  ghost_activation_threshold: 0.60
+  low_conf_threshold: 0.10
+  lost_track_buffer: 45
+  iou_threshold: 0.25
+  low_iou_threshold: 0.45
+  mask_freeze_ratio: 0.45
+  mask_ghost_ratio: 0.30
+  max_frozen_frames: 15
+  use_reid: true
+  reid_weight: 0.20
+  frame_rate: 30
+  trail_length: 20

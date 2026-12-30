@@ -33,10 +33,15 @@ class UDPVideoSender:
         self.bytes_sent = 0
         self.max_datagram_bytes = 0
 
-    def send_frame(self, frame: np.ndarray, frame_id: int) -> tuple[int, int]:
+    def send_frame(
+        self,
+        frame: np.ndarray,
+        frame_id: int,
+        roi_boxes: list[tuple[float, float, float, float]] | None = None,
+    ) -> tuple[int, int]:
         """Kareyi UDP blokları hâlinde gönderir. (gönderilen_paket, toplam_paket) döner."""
         t0 = time.perf_counter()
-        datagrams = self.packetizer.packetize(frame, frame_id=frame_id)
+        datagrams = self.packetizer.packetize(frame, frame_id=frame_id, roi_boxes=roi_boxes)
         sent = 0
 
         for dg in datagrams:

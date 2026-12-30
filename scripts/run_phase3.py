@@ -88,7 +88,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    det_cfg = cfg.get("detection", {})
+    det_cfg = cfg.get("detection", cfg.get("model", {}))
     trk_cfg = cfg.get("tracking", {})
 
     args.output.mkdir(parents=True, exist_ok=True)
